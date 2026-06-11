@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from mygitlib.objects import (
     create_blob, create_commit, build_tree_from_index,
-    read_object, parse_commit, walk_tree, compute_sha1
+    read_object, parse_commit, walk_tree, compute_sha1, write_object
 )
 from mygitlib.index import read_index, write_index, add_to_index
 from mygitlib.refs import (
@@ -22,7 +22,7 @@ from mygitlib.utils import (
 )
 from mygitlib.diff import compute_diff, three_way_merge
 from mygitlib.merge_core import (
-    find_lca, is_ancestor, get_parents, get_commit_metadata
+    find_lca, is_ancestor, get_parents, get_commit_metadata, depth_map
 )
 
 
@@ -687,6 +687,515 @@ def cmd_merge(args):
     return 0
 
 
+REBASE_APPLY_DIR = "rebase-apply"
+REBASE_HEAD = "head-name"
+REBASE_ONTO = "onto"
+REBASE_ORIG_HEAD = "orig-head"
+REBASE_TODO = "todo"
+REBASE_DONE = "done"
+REBASE_CURRENT = "current"
+REBASE_MESSAGE = "message"
+REBASE_AUTHOR = "author"
+REBASE_AUTHOR_TIME = "author-time"
+REBASE_AUTHOR_EMAIL = "author-email"
+
+
+def _rebase_dir(git_dir):
+    return os.path.join(git_dir, REBASE_APPLY_DIR)
+
+
+def _rebase_in_progress(git_dir):
+    return os.path.isdir(_rebase_dir(git_dir))
+
+
+def _read_rebase_file(git_dir, name):
+    path = os.path.join(_rebase_dir(git_dir), name)
+    if not os.path.exists(path):
+        return None
+    with open(path, "r") as f:
+        return f.read().strip()
+
+
+def _write_rebase_file(git_dir, name, content):
+    path = os.path.join(_rebase_dir(git_dir), name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        if content.endswith("\n"):
+            f.write(content)
+        else:
+            f.write(content + "\n")
+
+
+def _append_rebase_file(git_dir, name, line):
+    path = os.path.join(_rebase_dir(git_dir), name)
+    with open(path, "a") as f:
+        f.write(line + "\n")
+
+
+def _init_rebase_state(git_dir, orig_head_sha, head_ref, onto_sha, commits):
+    rdir = _rebase_dir(git_dir)
+    if os.path.exists(rdir):
+        import shutil
+        shutil.rmtree(rdir)
+    os.makedirs(rdir, exist_ok=True)
+    _write_rebase_file(git_dir, REBASE_ORIG_HEAD, orig_head_sha)
+    _write_rebase_file(git_dir, REBASE_HEAD, head_ref if head_ref else orig_head_sha)
+    _write_rebase_file(git_dir, REBASE_ONTO, onto_sha)
+    todo_lines = []
+    for sha in commits:
+        todo_lines.append(f"pick {sha}")
+    _write_rebase_file(git_dir, REBASE_TODO, "\n".join(todo_lines))
+    _write_rebase_file(git_dir, REBASE_DONE, "")
+
+
+def _read_todo(git_dir):
+    content = _read_rebase_file(git_dir, REBASE_TODO)
+    if not content:
+        return []
+    items = []
+    for line in content.split("\n"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) >= 2:
+            items.append((parts[0], parts[1]))
+    return items
+
+
+def _write_todo(git_dir, items):
+    lines = [f"{op} {sha}" for op, sha in items]
+    _write_rebase_file(git_dir, REBASE_TODO, "\n".join(lines))
+
+
+def _pop_next_todo(git_dir):
+    items = _read_todo(git_dir)
+    if not items:
+        return None
+    first = items[0]
+    rest = items[1:]
+    _write_todo(git_dir, rest)
+    return first
+
+
+def _parse_author_line(author_line):
+    name = author_line
+    email = ""
+    timestamp = 0
+    if " <" in author_line:
+        name_part, rest = author_line.split(" <", 1)
+        name = name_part
+        if "> " in rest:
+            email_part, time_part = rest.split("> ", 1)
+            email = email_part
+            ts_parts = time_part.split()
+            if ts_parts:
+                try:
+                    timestamp = int(ts_parts[0])
+                except ValueError:
+                    timestamp = 0
+    return name, email, timestamp
+
+
+def _get_commit_files(git_dir, sha):
+    if sha is None:
+        return {}
+    _, cc = read_object(git_dir, sha)
+    if cc is None:
+        return {}
+    m = parse_commit(cc)
+    return walk_tree(git_dir, m["tree"])
+
+
+def _apply_commit_3way(git_dir, repo_root, base_sha, our_sha, their_sha, commit_msg):
+    base_files = _get_commit_files(git_dir, base_sha)
+    our_files = _get_commit_files(git_dir, our_sha)
+    their_files = _get_commit_files(git_dir, their_sha)
+
+    all_paths = set(base_files.keys()) | set(our_files.keys()) | set(their_files.keys())
+    new_index = {}
+    conflicts = []
+    results = {}
+
+    for path in sorted(all_paths):
+        b_info = base_files.get(path)
+        o_info = our_files.get(path)
+        t_info = their_files.get(path)
+
+        if o_info == t_info:
+            if o_info is not None:
+                new_index[path] = o_info
+                results[path] = _get_blob_text(git_dir, o_info[1])
+            continue
+
+        if b_info == o_info and t_info is not None:
+            new_index[path] = t_info
+            results[path] = _get_blob_text(git_dir, t_info[1])
+            continue
+
+        if b_info == t_info and o_info is not None:
+            new_index[path] = o_info
+            results[path] = _get_blob_text(git_dir, o_info[1])
+            continue
+
+        if o_info is None and t_info is not None and b_info is None:
+            new_index[path] = t_info
+            results[path] = _get_blob_text(git_dir, t_info[1])
+            continue
+
+        if t_info is None and o_info is not None and b_info is None:
+            new_index[path] = o_info
+            results[path] = _get_blob_text(git_dir, o_info[1])
+            continue
+
+        if o_info is None and t_info is not None and b_info is not None:
+            conflicts.append((path, "modify/delete"))
+            base_text = _get_blob_text(git_dir, b_info[1])
+            _, merged_text = three_way_merge(
+                base_text, "", _get_blob_text(git_dir, t_info[1]),
+                "HEAD", commit_msg[:30]
+            )
+            results[path] = merged_text
+            mode = t_info[0]
+            content_bytes = merged_text.encode("utf-8")
+            new_sha = create_blob(git_dir, content_bytes)
+            new_index[path] = (mode, new_sha)
+            continue
+
+        if t_info is None and o_info is not None and b_info is not None:
+            conflicts.append((path, "modify/delete"))
+            base_text = _get_blob_text(git_dir, b_info[1])
+            _, merged_text = three_way_merge(
+                base_text, _get_blob_text(git_dir, o_info[1]), "",
+                "HEAD", commit_msg[:30]
+            )
+            results[path] = merged_text
+            mode = o_info[0]
+            content_bytes = merged_text.encode("utf-8")
+            new_sha = create_blob(git_dir, content_bytes)
+            new_index[path] = (mode, new_sha)
+            continue
+
+        base_text = _get_blob_text(git_dir, b_info[1]) if b_info else ""
+        our_text = _get_blob_text(git_dir, o_info[1]) if o_info else ""
+        their_text = _get_blob_text(git_dir, t_info[1]) if t_info else ""
+
+        merged_text, has_conflict = three_way_merge(
+            base_text, our_text, their_text,
+            "HEAD", commit_msg[:30]
+        )
+        results[path] = merged_text
+        mode = o_info[0] if o_info else (t_info[0] if t_info else "100644")
+        content_bytes = merged_text.encode("utf-8")
+        new_sha = create_blob(git_dir, content_bytes)
+        new_index[path] = (mode, new_sha)
+        if has_conflict:
+            conflicts.append((path, "content"))
+
+    for path, text in results.items():
+        full = os.path.join(repo_root, path)
+        mode, _ = new_index.get(path, ("100644", ""))
+        write_file_bytes(full, text.encode("utf-8"))
+        if mode == "100755":
+            import stat
+            try:
+                os.chmod(full, os.stat(full).st_mode | stat.S_IEXEC)
+            except OSError:
+                pass
+
+    write_index(git_dir, new_index)
+    return conflicts, new_index
+
+
+def _finish_rebase(git_dir):
+    import shutil
+    rdir = _rebase_dir(git_dir)
+    if os.path.exists(rdir):
+        shutil.rmtree(rdir)
+
+
+def _collect_commits_to_rebase(git_dir, head_sha, lca_sha):
+    result = []
+    visited = set()
+    stack = [head_sha]
+    order = []
+    while stack:
+        sha = stack.pop()
+        if sha in visited or sha == lca_sha:
+            continue
+        visited.add(sha)
+        order.append(sha)
+        parents = get_parents(git_dir, sha)
+        for p in parents:
+            if p not in visited and p != lca_sha:
+                stack.append(p)
+    depths = depth_map(git_dir, head_sha)
+    order.sort(key=lambda s: depths.get(s, float("inf")), reverse=True)
+    return order
+
+
+def _resolve_target_sha(git_dir, target):
+    branches = list_branches(git_dir)
+    if target in branches:
+        from mygitlib.refs import read_ref
+        return read_ref(git_dir, f"refs/heads/{target}")
+    obj_type, _ = read_object(git_dir, target)
+    if obj_type == "commit":
+        return target
+    return None
+
+
+def cmd_rebase(args):
+    git_dir = find_git_dir(os.getcwd())
+    if git_dir is None:
+        print("fatal: not a mygit repository", file=sys.stderr)
+        return 1
+    repo_root = get_repo_root(os.getcwd())
+
+    if args.abort:
+        return _cmd_rebase_abort(git_dir, repo_root)
+
+    if args.cont:
+        return _cmd_rebase_continue(git_dir, repo_root)
+
+    target = args.target
+    if target is None:
+        print("fatal: target required for rebase", file=sys.stderr)
+        return 1
+
+    if _rebase_in_progress(git_dir):
+        print("fatal: It seems that there is already a rebase-apply directory, and", file=sys.stderr)
+        print("I wonder if you are in the middle of another rebase.", file=sys.stderr)
+        return 1
+
+    if is_dirty(repo_root, git_dir):
+        print("error: Your local changes would be overwritten by rebase.", file=sys.stderr)
+        print("Please commit your changes or stash them before you rebase.", file=sys.stderr)
+        print("Aborting", file=sys.stderr)
+        return 1
+
+    head_sha = get_head_sha(git_dir)
+    if head_sha is None:
+        print("fatal: nothing to rebase (no commits)", file=sys.stderr)
+        return 1
+
+    target_sha = _resolve_target_sha(git_dir, target)
+    if target_sha is None:
+        print(f"fatal: invalid upstream '{target}'", file=sys.stderr)
+        return 1
+
+    if head_sha == target_sha:
+        print("Current branch is up to date.")
+        return 0
+
+    if is_ancestor(git_dir, head_sha, target_sha):
+        print("Current branch is up to date.")
+        return 0
+
+    if is_ancestor(git_dir, target_sha, head_sha):
+        print("First, rewinding head to replay your work on top of it...")
+        print(f"Fast-forwarded master to {target}.")
+        _, commit_content = read_object(git_dir, target_sha)
+        meta = parse_commit(commit_content)
+        tree_sha = meta["tree"]
+        checkout_tree(git_dir, tree_sha, repo_root)
+        head_files = walk_tree(git_dir, tree_sha)
+        index_entries = {p: info for p, info in head_files.items()}
+        write_index(git_dir, index_entries)
+        set_head_sha(git_dir, target_sha)
+        return 0
+
+    lca_sha = find_lca(git_dir, head_sha, target_sha)
+    if lca_sha is None:
+        print("fatal: refusing to rebase unrelated histories", file=sys.stderr)
+        return 1
+
+    commits = _collect_commits_to_rebase(git_dir, head_sha, lca_sha)
+    if not commits:
+        print("Current branch is up to date.")
+        return 0
+
+    kind, head_target = read_head(git_dir)
+    head_ref = ""
+    if kind == "ref":
+        head_ref = head_target
+
+    _init_rebase_state(git_dir, head_sha, head_ref, target_sha, commits)
+
+    print("First, rewinding head to replay your work on top of it...")
+    _, target_cc = read_object(git_dir, target_sha)
+    target_meta = parse_commit(target_cc)
+    checkout_tree(git_dir, target_meta["tree"], repo_root)
+    target_files = walk_tree(git_dir, target_meta["tree"])
+    write_index(git_dir, {p: info for p, info in target_files.items()})
+    set_head_sha(git_dir, target_sha)
+
+    return _run_rebase_loop(git_dir, repo_root, commits)
+
+
+def _run_rebase_loop(git_dir, repo_root, commits=None):
+    while True:
+        todo = _read_todo(git_dir)
+        if not todo:
+            _finish_rebase(git_dir)
+            print("Successfully rebased.")
+            return 0
+
+        op, commit_sha = _pop_next_todo(git_dir)
+        if op != "pick":
+            continue
+
+        _, commit_cc = read_object(git_dir, commit_sha)
+        commit_meta = parse_commit(commit_cc)
+        commit_msg = commit_meta.get("message", "")
+        author_line = commit_meta.get("author", "")
+        author_name, author_email, author_ts = _parse_author_line(author_line)
+        parents = commit_meta.get("parents", [])
+        base_sha = parents[0] if parents else None
+
+        current_head = get_head_sha(git_dir)
+
+        conflicts, new_index = _apply_commit_3way(
+            git_dir, repo_root, base_sha, current_head, commit_sha, commit_msg
+        )
+
+        if conflicts:
+            print(f"Applying: {commit_msg.splitlines()[0] if commit_msg else commit_sha[:7]}")
+            for path, kind in conflicts:
+                print(f"CONFLICT ({kind}): Merge conflict in {path}")
+            print("Resolve all conflicts manually, mark them as resolved with")
+            print('"mygit add <file>", then run "mygit rebase --continue".')
+            print('If you prefer to skip this patch, run "mygit rebase --abort" instead.')
+
+            _write_rebase_file(git_dir, REBASE_CURRENT, commit_sha)
+            _write_rebase_file(git_dir, REBASE_MESSAGE, commit_msg)
+            _write_rebase_file(git_dir, REBASE_AUTHOR, author_name)
+            _write_rebase_file(git_dir, REBASE_AUTHOR_EMAIL, author_email)
+            _write_rebase_file(git_dir, REBASE_AUTHOR_TIME, str(author_ts))
+            _append_rebase_file(git_dir, REBASE_DONE, f"pick {commit_sha}")
+            return 1
+
+        tree_sha = build_tree_from_index(git_dir, new_index)
+        new_parents = [current_head] if current_head else []
+
+        import time as _time
+        committer_name = os.environ.get("USER", "mygit")
+        committer_ts = int(_time.time())
+
+        new_commit_sha = create_commit(
+            git_dir, tree_sha, new_parents, author_name, commit_msg,
+            timestamp=author_ts,
+            committer=committer_name,
+            committer_timestamp=committer_ts,
+            author_email=author_email,
+            committer_email=f"{committer_name}@mygit"
+        )
+        set_head_sha(git_dir, new_commit_sha)
+
+        short = commit_sha[:7]
+        first_line = commit_msg.splitlines()[0] if commit_msg else ""
+        print(f"Applying: {first_line} [{short}]")
+        _append_rebase_file(git_dir, REBASE_DONE, f"pick {commit_sha}")
+
+
+def _cmd_rebase_continue(git_dir, repo_root):
+    if not _rebase_in_progress(git_dir):
+        print("fatal: no rebase in progress?", file=sys.stderr)
+        return 1
+
+    commit_sha = _read_rebase_file(git_dir, REBASE_CURRENT)
+    commit_msg = _read_rebase_file(git_dir, REBASE_MESSAGE)
+    author_name = _read_rebase_file(git_dir, REBASE_AUTHOR) or os.environ.get("USER", "mygit")
+    author_email = _read_rebase_file(git_dir, REBASE_AUTHOR_EMAIL) or f"{author_name}@mygit"
+    author_ts_str = _read_rebase_file(git_dir, REBASE_AUTHOR_TIME)
+    try:
+        author_ts = int(author_ts_str) if author_ts_str else 0
+    except ValueError:
+        author_ts = 0
+
+    if commit_sha is None:
+        print("fatal: cannot continue: no current commit", file=sys.stderr)
+        return 1
+
+    index_entries = read_index(git_dir)
+    has_unmerged = False
+    for path, (mode, sha) in index_entries.items():
+        full = os.path.join(repo_root, path)
+        if os.path.exists(full):
+            content = read_file_bytes(full)
+            try:
+                text = content.decode("utf-8")
+                if "<<<<<<<" in text or "=======" in text or ">>>>>>>" in text:
+                    has_unmerged = True
+                    break
+            except Exception:
+                pass
+
+    if has_unmerged:
+        print("error: you have unmerged files.", file=sys.stderr)
+        print("Please, fix them up in the work tree,", file=sys.stderr)
+        print('and then use "mygit add <file>"', file=sys.stderr)
+        print('as appropriate to mark resolution,', file=sys.stderr)
+        print('or use "mygit rebase --abort".', file=sys.stderr)
+        return 1
+
+    current_head = get_head_sha(git_dir)
+    tree_sha = build_tree_from_index(git_dir, index_entries)
+    new_parents = [current_head] if current_head else []
+
+    import time as _time
+    committer_name = os.environ.get("USER", "mygit")
+    committer_ts = int(_time.time())
+
+    new_commit_sha = create_commit(
+        git_dir, tree_sha, new_parents, author_name, commit_msg,
+        timestamp=author_ts,
+        committer=committer_name,
+        committer_timestamp=committer_ts,
+        author_email=author_email,
+        committer_email=f"{committer_name}@mygit"
+    )
+    set_head_sha(git_dir, new_commit_sha)
+
+    first_line = commit_msg.splitlines()[0] if commit_msg else ""
+    short = commit_sha[:7]
+    print(f"Applying: {first_line} [{short}]")
+
+    return _run_rebase_loop(git_dir, repo_root)
+
+
+def _cmd_rebase_abort(git_dir, repo_root):
+    if not _rebase_in_progress(git_dir):
+        print("fatal: There is no merge to abort (MERGE_HEAD missing).", file=sys.stderr)
+        print("fatal: no rebase in progress?", file=sys.stderr)
+        return 1
+
+    orig_head_sha = _read_rebase_file(git_dir, REBASE_ORIG_HEAD)
+    head_ref = _read_rebase_file(git_dir, REBASE_HEAD)
+
+    if orig_head_sha is None:
+        print("fatal: Could not determine original HEAD", file=sys.stderr)
+        return 1
+
+    _, orig_cc = read_object(git_dir, orig_head_sha)
+    orig_meta = parse_commit(orig_cc)
+    tree_sha = orig_meta["tree"]
+    checkout_tree(git_dir, tree_sha, repo_root)
+    head_files = walk_tree(git_dir, tree_sha)
+    write_index(git_dir, {p: info for p, info in head_files.items()})
+
+    if head_ref and "/" in head_ref:
+        write_head(git_dir, head_ref)
+        from mygitlib.refs import write_ref
+        write_ref(git_dir, head_ref, orig_head_sha)
+    else:
+        write_head(git_dir, orig_head_sha)
+
+    _finish_rebase(git_dir)
+    print("Rebase aborted; HEAD restored to original position.")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(prog="mygit", description="Minimal Git implementation")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -732,6 +1241,14 @@ def main():
     p_merge = subparsers.add_parser("merge", help="Join two or more development histories together")
     p_merge.add_argument("branch")
     p_merge.set_defaults(func=cmd_merge)
+
+    p_rebase = subparsers.add_parser("rebase", help="Reapply commits on top of another base tip")
+    p_rebase.add_argument("target", nargs="?", default=None, help="Upstream branch or commit to rebase onto")
+    p_rebase.add_argument("--continue", dest="cont", action="store_true",
+                          help="Continue after resolving conflicts")
+    p_rebase.add_argument("--abort", dest="abort", action="store_true",
+                          help="Abort the rebase operation")
+    p_rebase.set_defaults(func=cmd_rebase)
 
     args = parser.parse_args()
     if hasattr(args, "func"):

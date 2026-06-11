@@ -67,16 +67,25 @@ def parse_tree(content):
     return entries
 
 
-def create_commit(git_dir, tree_sha, parent_shas, author, message, timestamp=None):
+def create_commit(git_dir, tree_sha, parent_shas, author, message, timestamp=None,
+                  committer=None, committer_timestamp=None, author_email=None, committer_email=None):
     if timestamp is None:
         import time
         timestamp = int(time.time())
+    if committer is None:
+        committer = author
+    if committer_timestamp is None:
+        committer_timestamp = timestamp
+    if author_email is None:
+        author_email = f"{author}@mygit"
+    if committer_email is None:
+        committer_email = f"{committer}@mygit"
     lines = []
     lines.append(f"tree {tree_sha}")
     for p in parent_shas:
         lines.append(f"parent {p}")
-    lines.append(f"author {author} <{author}@mygit> {timestamp} +0800")
-    lines.append(f"committer {author} <{author}@mygit> {timestamp} +0800")
+    lines.append(f"author {author} <{author_email}> {timestamp} +0800")
+    lines.append(f"committer {committer} <{committer_email}> {committer_timestamp} +0800")
     lines.append("")
     lines.append(message)
     content = "\n".join(lines).encode()

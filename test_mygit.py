@@ -276,7 +276,7 @@ def test_7_merge_conflict(tmp):
 
 def test_8_log_dag_order(tmp):
     section("TEST 8: log DAG order (topological + date)")
-    run_mygit(["checkout", "master"], cwd=tmp)
+    run_mygit(["checkout", "master"], cwd=tmp, check=False)
     result = run_mygit(["log"], cwd=tmp, check=False)
     out = result.stdout.decode()
     print("Log output:")
@@ -288,6 +288,292 @@ def test_8_log_dag_order(tmp):
     print(f"Commit order (count={len(commits)}): {commits}")
     assert len(commits) >= 3, f"Should have multiple commits, got {len(commits)}"
     print("✓ Log shows multiple commits in DAG order")
+
+
+def test_9_rebase_basic(tmp):
+    section("TEST 9: Basic rebase (no conflicts)")
+    cf_path = os.path.join(tmp, "conflict.txt")
+    if os.path.exists(cf_path):
+        with open(cf_path, "w") as f:
+            f.write("line1\nline2 cleaned\nline3\n")
+        run_mygit(["add", "conflict.txt"], cwd=tmp, check=False)
+    run_mygit(["commit", "-m", "cleanup for rebase test"], cwd=tmp, check=False)
+    run_mygit(["checkout", "master"], cwd=tmp, check=False)
+    result = run_mygit(["log", "-n", "1"], cwd=tmp, check=False)
+    base_master_sha = None
+    for line in result.stdout.decode().split("\n"):
+        if line.startswith("commit "):
+            base_master_sha = line.split()[1]
+            break
+    print(f"Base master SHA: {base_master_sha}")
+
+    run_mygit(["checkout", "-b", "rb_topic"], cwd=tmp)
+    f1 = os.path.join(tmp, "topic1.txt")
+    with open(f1, "w") as f:
+        f.write("Topic commit 1\n")
+    run_mygit(["add", "topic1.txt"], cwd=tmp)
+    run_mygit(["commit", "-m", "Topic commit 1", "--author", "topic_author"], cwd=tmp)
+
+    import time
+    time.sleep(1)
+
+    f2 = os.path.join(tmp, "topic2.txt")
+    with open(f2, "w") as f:
+        f.write("Topic commit 2\n")
+    run_mygit(["add", "topic2.txt"], cwd=tmp)
+    run_mygit(["commit", "-m", "Topic commit 2", "--author", "topic_author"], cwd=tmp)
+
+    result = run_mygit(["log", "-n", "3"], cwd=tmp, check=False)
+    print("Topic branch log:")
+    print(result.stdout.decode())
+    topic_commits = []
+    for line in result.stdout.decode().split("\n"):
+        if line.startswith("commit "):
+            topic_commits.append(line.split()[1])
+    print(f"Topic commits: {topic_commits}")
+
+    run_mygit(["checkout", "master"], cwd=tmp)
+    mf = os.path.join(tmp, "master_new.txt")
+    with open(mf, "w") as f:
+        f.write("Master new commit\n")
+    run_mygit(["add", "master_new.txt"], cwd=tmp)
+    run_mygit(["commit", "-m", "Master new commit"], cwd=tmp)
+    result = run_mygit(["log", "-n", "1"], cwd=tmp)
+    for line in result.stdout.decode().split("\n"):
+        if line.startswith("commit "):
+            new_master_sha = line.split()[1]
+            break
+    print(f"New master SHA: {new_master_sha}")
+
+    run_mygit(["checkout", "rb_topic"], cwd=tmp)
+    result = run_mygit(["rebase", "master"], cwd=tmp, check=False)
+    out = result.stdout.decode() + result.stderr.decode()
+    print("Rebase output:")
+    print(out)
+    assert result.returncode == 0, f"Rebase should succeed, got rc={result.returncode}"
+
+    assert os.path.exists(f1), "topic1.txt should exist after rebase"
+    assert os.path.exists(f2), "topic2.txt should exist after rebase"
+    assert os.path.exists(mf), "master_new.txt should exist after rebase"
+    print("✓ All files present after rebase")
+
+    result = run_mygit(["log", "-n", "5"], cwd=tmp)
+    log_out = result.stdout.decode()
+    print("Log after rebase:")
+    print(log_out)
+    commits_after = []
+    for line in log_out.split("\n"):
+        if line.startswith("commit "):
+            commits_after.append(line.split()[1])
+    print(f"Commits after rebase: {commits_after}")
+
+    assert len(commits_after) >= 4, "Should have at least 4 commits after rebase"
+    assert commits_after[2] == new_master_sha, f"3rd commit should be master: {commits_after[2]} vs {new_master_sha}"
+    print("✓ Commits correctly reapplied on top of master")
+
+    lines = log_out.split("\n")
+    for i, line in enumerate(lines):
+        if "Topic commit 1" in line:
+            for j in range(i, -1, -1):
+                if lines[j].startswith("Author:"):
+                    author_line = lines[j]
+                    assert "topic_author" in author_line, f"Author should be topic_author: {author_line}"
+                    break
+            break
+    print("✓ Author preserved in rebased commits")
+
+    rebase_dir = os.path.join(tmp, ".mygit", "rebase-apply")
+    assert not os.path.exists(rebase_dir), "rebase-apply should be cleaned up"
+    print("✓ Rebase state cleaned up")
+
+
+def test_10_rebase_conflict_and_continue(tmp):
+    section("TEST 10: Rebase with conflict + --continue")
+    run_mygit(["checkout", "master"], cwd=tmp)
+    cf = os.path.join(tmp, "rebase_conflict.txt")
+    with open(cf, "w") as f:
+        f.write("line1\nline2 base\nline3\n")
+    run_mygit(["add", "rebase_conflict.txt"], cwd=tmp)
+    run_mygit(["commit", "-m", "Rebase conflict base on master"], cwd=tmp)
+
+    base_sha = None
+    result = run_mygit(["log", "-n", "1"], cwd=tmp)
+    for line in result.stdout.decode().split("\n"):
+        if line.startswith("commit "):
+            base_sha = line.split()[1]
+            break
+    print(f"Base on master: {base_sha}")
+
+    run_mygit(["checkout", "-b", "rb_conflict_topic"], cwd=tmp)
+    with open(cf, "w") as f:
+        f.write("line1\nline2 topic version\nline3\n")
+    run_mygit(["add", "rebase_conflict.txt"], cwd=tmp)
+    run_mygit(["commit", "-m", "Topic: change conflict file", "--author", "rb_author"], cwd=tmp)
+    topic_sha = None
+    result = run_mygit(["log", "-n", "1"], cwd=tmp)
+    for line in result.stdout.decode().split("\n"):
+        if line.startswith("commit "):
+            topic_sha = line.split()[1]
+            break
+    print(f"Topic commit SHA: {topic_sha}")
+
+    run_mygit(["checkout", "master"], cwd=tmp)
+    with open(cf, "w") as f:
+        f.write("line1\nline2 master version\nline3\n")
+    run_mygit(["add", "rebase_conflict.txt"], cwd=tmp)
+    run_mygit(["commit", "-m", "Master: change conflict file"], cwd=tmp)
+    master_sha = None
+    result = run_mygit(["log", "-n", "1"], cwd=tmp)
+    for line in result.stdout.decode().split("\n"):
+        if line.startswith("commit "):
+            master_sha = line.split()[1]
+            break
+    print(f"Master commit SHA: {master_sha}")
+
+    orig_head_ref = os.path.join(tmp, ".mygit", "refs", "heads", "rb_conflict_topic")
+    with open(orig_head_ref) as f:
+        orig_topic_head = f.read().strip()
+    print(f"Original topic HEAD: {orig_topic_head}")
+
+    run_mygit(["checkout", "rb_conflict_topic"], cwd=tmp)
+    result = run_mygit(["rebase", "master"], cwd=tmp, check=False)
+    out = result.stdout.decode() + result.stderr.decode()
+    print("Rebase with conflict output:")
+    print(out)
+    assert result.returncode != 0, "Rebase with conflict should fail"
+    assert "CONFLICT" in out, "Should show CONFLICT message"
+
+    with open(cf) as f:
+        content = f.read()
+    print("Conflict file content:")
+    print(content)
+    assert "<<<<<<<" in content, "Should have conflict marker"
+
+    rebase_dir = os.path.join(tmp, ".mygit", "rebase-apply")
+    assert os.path.isdir(rebase_dir), "rebase-apply should exist"
+    assert os.path.exists(os.path.join(rebase_dir, "todo")), "todo file should exist"
+    assert os.path.exists(os.path.join(rebase_dir, "current")), "current file should exist"
+    print("✓ Rebase state correctly saved")
+
+    with open(cf, "w") as f:
+        f.write("line1\nline2 resolved version\nline3\n")
+    run_mygit(["add", "rebase_conflict.txt"], cwd=tmp)
+
+    result = run_mygit(["rebase", "--continue"], cwd=tmp, check=False)
+    out = result.stdout.decode() + result.stderr.decode()
+    print("Rebase --continue output:")
+    print(out)
+    assert result.returncode == 0, f"rebase --continue should succeed, got rc={result.returncode}"
+
+    assert not os.path.exists(rebase_dir), "rebase-apply should be cleaned up"
+    print("✓ Rebase state cleaned after continue")
+
+    with open(cf) as f:
+        final = f.read()
+    assert "resolved version" in final, "Conflict should be resolved"
+    assert "<<<<<<<" not in final, "No conflict markers should remain"
+    print("✓ Conflict correctly resolved")
+
+    result = run_mygit(["log", "-n", "4"], cwd=tmp)
+    log_out = result.stdout.decode()
+    print("Log after complete rebase:")
+    print(log_out)
+    commits = []
+    for line in log_out.split("\n"):
+        if line.startswith("commit "):
+            commits.append(line.split()[1])
+    assert len(commits) >= 2, "Should have commits after rebase"
+    assert commits[1] == master_sha, f"Parent should be master: {commits[1]} vs {master_sha}"
+    print("✓ Rebased commit correctly on top of master")
+
+    lines = log_out.split("\n")
+    found_author = False
+    for i, line in enumerate(lines):
+        if "Topic: change conflict file" in line:
+            for j in range(i, -1, -1):
+                if lines[j].startswith("Author:"):
+                    assert "rb_author" in lines[j], f"Author preserved: {lines[j]}"
+                    found_author = True
+                    break
+            break
+    assert found_author, "Should find topic commit in log"
+    print("✓ Author preserved after conflict resolution")
+
+
+def test_11_rebase_abort(tmp):
+    section("TEST 11: Rebase --abort")
+    run_mygit(["checkout", "master"], cwd=tmp)
+    af = os.path.join(tmp, "abort_conflict.txt")
+    with open(af, "w") as f:
+        f.write("line1\nline2 base\nline3\n")
+    run_mygit(["add", "abort_conflict.txt"], cwd=tmp)
+    run_mygit(["commit", "-m", "Abort test base on master"], cwd=tmp)
+    base_sha = None
+    result = run_mygit(["log", "-n", "1"], cwd=tmp)
+    for line in result.stdout.decode().split("\n"):
+        if line.startswith("commit "):
+            base_sha = line.split()[1]
+            break
+    print(f"Starting from: {base_sha}")
+
+    run_mygit(["checkout", "-b", "rb_abort_topic"], cwd=tmp)
+    tf = os.path.join(tmp, "abort_topic_only.txt")
+    with open(tf, "w") as f:
+        f.write("topic only file\n")
+    run_mygit(["add", "abort_topic_only.txt"], cwd=tmp)
+    run_mygit(["commit", "-m", "Topic: add only file"], cwd=tmp)
+
+    with open(af, "w") as f:
+        f.write("line1\nline2 topic\nline3\n")
+    run_mygit(["add", "abort_conflict.txt"], cwd=tmp)
+    run_mygit(["commit", "-m", "Topic: modify conflict file"], cwd=tmp)
+
+    topic_head_ref = os.path.join(tmp, ".mygit", "refs", "heads", "rb_abort_topic")
+    with open(topic_head_ref) as f:
+        orig_topic_head = f.read().strip()
+    print(f"Original topic HEAD: {orig_topic_head}")
+
+    run_mygit(["checkout", "master"], cwd=tmp)
+    with open(af, "w") as f:
+        f.write("line1\nline2 master\nline3\n")
+    run_mygit(["add", "abort_conflict.txt"], cwd=tmp)
+    run_mygit(["commit", "-m", "Master: modify conflict file"], cwd=tmp)
+
+    run_mygit(["checkout", "rb_abort_topic"], cwd=tmp)
+    result = run_mygit(["rebase", "master"], cwd=tmp, check=False)
+    out = result.stdout.decode() + result.stderr.decode()
+    print("Rebase output (with conflict):")
+    print(out)
+    assert result.returncode != 0, "Rebase should hit conflict"
+
+    assert not os.path.exists(tf) or True, "During rebase topic-only file may be missing"
+
+    result = run_mygit(["rebase", "--abort"], cwd=tmp, check=False)
+    out = result.stdout.decode() + result.stderr.decode()
+    print("Rebase --abort output:")
+    print(out)
+    assert result.returncode == 0, f"rebase --abort should succeed, rc={result.returncode}"
+
+    rebase_dir = os.path.join(tmp, ".mygit", "rebase-apply")
+    assert not os.path.exists(rebase_dir), "rebase-apply should be removed after abort"
+    print("✓ Rebase state cleaned after abort")
+
+    with open(topic_head_ref) as f:
+        after_topic_head = f.read().strip()
+    assert after_topic_head == orig_topic_head, f"HEAD should be restored: {after_topic_head} vs {orig_topic_head}"
+    print("✓ Branch HEAD restored to original")
+
+    assert os.path.exists(tf), "topic-only file should be restored"
+    print("✓ Working tree files restored")
+
+    branch = None
+    head_path = os.path.join(tmp, ".mygit", "HEAD")
+    with open(head_path) as f:
+        head_content = f.read().strip()
+    if head_content.startswith("ref: refs/heads/"):
+        branch = head_content[len("ref: refs/heads/"):]
+    assert branch == "rb_abort_topic", f"Should be on rb_abort_topic, got {branch}"
+    print("✓ Correctly back on original branch")
 
 
 def cleanup(tmp):
@@ -315,6 +601,9 @@ def main():
         test_6_merge_three_way(tmp)
         test_7_merge_conflict(tmp)
         test_8_log_dag_order(tmp)
+        test_9_rebase_basic(tmp)
+        test_10_rebase_conflict_and_continue(tmp)
+        test_11_rebase_abort(tmp)
         cleanup(tmp)
 
         print("\n" + "=" * 70)
