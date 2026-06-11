@@ -1,0 +1,745 @@
+#!/usr/bin/env python3
+import os
+import sys
+import argparse
+import time
+import heapq
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from mygitlib.objects import (
+    create_blob, create_commit, build_tree_from_index,
+    read_object, parse_commit, walk_tree, compute_sha1
+)
+from mygitlib.index import read_index, write_index, add_to_index
+from mygitlib.refs import (
+    read_head, write_head, get_current_branch, get_head_sha,
+    set_head_sha, list_branches, create_branch as create_branch_ref
+)
+from mygitlib.utils import (
+    find_git_dir, get_repo_root, read_file_bytes, write_file_bytes,
+    detect_mode, get_working_tree, checkout_tree, is_dirty
+)
+from mygitlib.diff import compute_diff, three_way_merge
+from mygitlib.merge_core import (
+    find_lca, is_ancestor, get_parents, get_commit_metadata
+)
+
+
+def cmd_init(args):
+    cwd = os.getcwd()
+    git_dir = os.path.join(cwd, ".mygit")
+    os.makedirs(os.path.join(git_dir, "objects"), exist_ok=True)
+    os.makedirs(os.path.join(git_dir, "refs", "heads"), exist_ok=True)
+    write_head(git_dir, "refs/heads/master")
+    with open(os.path.join(git_dir, "description"), "w") as f:
+        f.write("Unnamed repository; edit this file 'description' to name the repository.\n")
+    print(f"Initialized empty MyGit repository in {git_dir}")
+    return 0
+
+
+def cmd_add(args):
+    git_dir = find_git_dir(os.getcwd())
+    if git_dir is None:
+        print("fatal: not a mygit repository", file=sys.stderr)
+        return 1
+    repo_root = get_repo_root(os.getcwd())
+    paths = args.paths
+    for p in paths:
+        full = os.path.abspath(p)
+        if not os.path.exists(full):
+            print(f"fatal: pathspec '{p}' did not match any files", file=sys.stderr)
+            return 1
+        if os.path.isdir(full):
+            for root, dirs, files in os.walk(full):
+                dirs[:] = [d for d in dirs if d != ".mygit"]
+                for f in files:
+                    fp = os.path.join(root, f)
+                    rel = os.path.relpath(fp, repo_root)
+                    _add_file(git_dir, repo_root, fp, rel)
+        else:
+            rel = os.path.relpath(full, repo_root)
+            _add_file(git_dir, repo_root, full, rel)
+    return 0
+
+
+def _add_file(git_dir, repo_root, full_path, rel_path):
+    mode = detect_mode(full_path)
+    content = read_file_bytes(full_path)
+    sha = create_blob(git_dir, content)
+    add_to_index(git_dir, rel_path, mode, sha)
+
+
+def cmd_commit(args):
+    git_dir = find_git_dir(os.getcwd())
+    if git_dir is None:
+        print("fatal: not a mygit repository", file=sys.stderr)
+        return 1
+    index_entries = read_index(git_dir)
+    if not index_entries:
+        head_sha = get_head_sha(git_dir)
+        if head_sha is None:
+            print("fatal: nothing to commit (create/copy files and use 'mygit add')", file=sys.stderr)
+            return 1
+        _, commit_content = read_object(git_dir, head_sha)
+        meta = parse_commit(commit_content)
+        head_tree = walk_tree(git_dir, meta["tree"])
+        if not head_tree:
+            print("fatal: nothing to commit (working directory clean)", file=sys.stderr)
+            return 1
+    tree_sha = build_tree_from_index(git_dir, index_entries)
+    head_sha = get_head_sha(git_dir)
+    parents = [head_sha] if head_sha else []
+    author = args.author if args.author else os.environ.get("USER", "mygit")
+    message = args.message if args.message else args.m
+    if not message:
+        if args.file:
+            with open(args.file, "r") as f:
+                message = f.read().rstrip("\n")
+        else:
+            print("fatal: commit message required", file=sys.stderr)
+            return 1
+    commit_sha = create_commit(git_dir, tree_sha, parents, author, message)
+    set_head_sha(git_dir, commit_sha)
+    branch = get_current_branch(git_dir)
+    if branch:
+        short = commit_sha[:7]
+        parent_info = ""
+        if not parents:
+            parent_info = " (root-commit)"
+        print(f"[{branch}{parent_info} {short}] {message.splitlines()[0]}")
+    else:
+        print(f"[HEAD {commit_sha[:7]}] {message.splitlines()[0]}")
+    return 0
+
+
+def cmd_log(args):
+    git_dir = find_git_dir(os.getcwd())
+    if git_dir is None:
+        print("fatal: not a mygit repository", file=sys.stderr)
+        return 1
+    head_sha = get_head_sha(git_dir)
+    if head_sha is None:
+        print("fatal: your current branch does not have any commits yet", file=sys.stderr)
+        return 1
+
+    visited = set()
+    counter = 0
+    heap = []
+
+    def push(sha):
+        nonlocal counter
+        if sha in visited:
+            return
+        meta = get_commit_metadata(git_dir, sha)
+        if meta is None:
+            return
+        author_line = meta.get("author", "")
+        ts = 0
+        parts = author_line.rsplit(" ", 2)
+        if len(parts) >= 2:
+            try:
+                ts = int(parts[-2])
+            except (ValueError, IndexError):
+                ts = 0
+        counter += 1
+        heapq.heappush(heap, (-ts, counter, sha, meta))
+        visited.add(sha)
+
+    push(head_sha)
+
+    count = 0
+    max_count = args.n if args.n else float("inf")
+
+    while heap and count < max_count:
+        neg_ts, _, sha, meta = heapq.heappop(heap)
+        count += 1
+        ts = -neg_ts
+        date_str = time.strftime("%a %b %d %H:%M:%S %Y +0800", time.localtime(ts))
+        author_part = meta.get("author", "")
+        author_name = author_part.split(" <")[0] if " <" in author_part else author_part
+        first_line = meta.get("message", "").splitlines()[0] if meta.get("message") else ""
+        print(f"commit {sha}")
+        if "parents" in meta and len(meta["parents"]) > 1:
+            print(f"Merge: {' '.join(p[:7] for p in meta['parents'])}")
+        print(f"Author: {author_part}")
+        print(f"Date:   {date_str}")
+        print()
+        for line in meta.get("message", "").splitlines():
+            print(f"    {line}")
+        print()
+        for p in meta.get("parents", []):
+            push(p)
+    return 0
+
+
+def cmd_branch(args):
+    git_dir = find_git_dir(os.getcwd())
+    if git_dir is None:
+        print("fatal: not a mygit repository", file=sys.stderr)
+        return 1
+
+    if args.delete:
+        target = args.branch_name
+        branches = list_branches(git_dir)
+        if target not in branches:
+            print(f"error: branch '{target}' not found.", file=sys.stderr)
+            return 1
+        current = get_current_branch(git_dir)
+        if current == target:
+            print(f"error: Cannot delete branch '{target}' checked out at '{git_dir}'", file=sys.stderr)
+            return 1
+        from mygitlib.refs import delete_branch
+        delete_branch(git_dir, target)
+        print(f"Deleted branch {target}")
+        return 0
+
+    if args.branch_name is None:
+        branches = list_branches(git_dir)
+        current = get_current_branch(git_dir)
+        for b in branches:
+            prefix = "* " if b == current else "  "
+            print(f"{prefix}{b}")
+        return 0
+
+    branches = list_branches(git_dir)
+    if args.branch_name in branches and not args.force:
+        print(f"fatal: A branch named '{args.branch_name}' already exists.", file=sys.stderr)
+        return 1
+    create_branch_ref(git_dir, args.branch_name)
+    return 0
+
+
+def cmd_checkout(args):
+    git_dir = find_git_dir(os.getcwd())
+    if git_dir is None:
+        print("fatal: not a mygit repository", file=sys.stderr)
+        return 1
+    repo_root = get_repo_root(os.getcwd())
+    target = args.branch
+    if target is None:
+        print("fatal: you need to specify a branch or commit", file=sys.stderr)
+        return 1
+
+    if args.b:
+        branches = list_branches(git_dir)
+        if target in branches:
+            print(f"fatal: A branch named '{target}' already exists.", file=sys.stderr)
+            return 1
+        if is_dirty(repo_root, git_dir):
+            print("error: Your local changes would be overwritten by checkout.", file=sys.stderr)
+            print("Please commit your changes or stash them before you switch branches.", file=sys.stderr)
+            return 1
+        create_branch_ref(git_dir, target)
+        target_ref = f"refs/heads/{target}"
+        write_head(git_dir, target_ref)
+        print(f"Switched to a new branch '{target}'")
+        return 0
+
+    branches = list_branches(git_dir)
+    target_is_branch = target in branches
+    target_sha = None
+
+    if target_is_branch:
+        target_ref = f"refs/heads/{target}"
+        from mygitlib.refs import read_ref
+        target_sha = read_ref(git_dir, target_ref)
+    else:
+        target_sha = target
+        obj_type, _ = read_object(git_dir, target_sha)
+        if obj_type is None:
+            print(f"error: pathspec '{target}' did not match any file(s) known to mygit", file=sys.stderr)
+            return 1
+
+    if is_dirty(repo_root, git_dir):
+        print("error: Your local changes would be overwritten by checkout.", file=sys.stderr)
+        print("Please commit your changes or stash them before you switch branches.", file=sys.stderr)
+        print("Aborting", file=sys.stderr)
+        return 1
+
+    if target_sha is None:
+        print(f"error: invalid reference: {target}", file=sys.stderr)
+        return 1
+
+    obj_type, commit_content = read_object(git_dir, target_sha)
+    if obj_type != "commit":
+        print(f"error: reference '{target}' is not a commit", file=sys.stderr)
+        return 1
+    meta = parse_commit(commit_content)
+    tree_sha = meta["tree"]
+    checkout_tree(git_dir, tree_sha, repo_root)
+    head_files = walk_tree(git_dir, tree_sha)
+    index_entries = {path: info for path, info in head_files.items()}
+    write_index(git_dir, index_entries)
+
+    if target_is_branch:
+        write_head(git_dir, f"refs/heads/{target}")
+        print(f"Switched to branch '{target}'")
+    else:
+        write_head(git_dir, target_sha)
+        print(f"Note: checking out '{target_sha}'.")
+        print()
+        print("You are in 'detached HEAD' state.")
+    return 0
+
+
+def cmd_diff(args):
+    git_dir = find_git_dir(os.getcwd())
+    if git_dir is None:
+        print("fatal: not a mygit repository", file=sys.stderr)
+        return 1
+    repo_root = get_repo_root(os.getcwd())
+
+    if args.cached:
+        _diff_head_vs_index(git_dir)
+        return 0
+    if args.commit:
+        _diff_two_commits(git_dir, args.commit, args.commit2)
+        return 0
+
+    _diff_index_vs_worktree(git_dir, repo_root)
+    return 0
+
+
+def _get_blob_text(git_dir, sha):
+    obj_type, content = read_object(git_dir, sha)
+    if obj_type != "blob" or content is None:
+        return ""
+    try:
+        return content.decode("utf-8", errors="replace")
+    except Exception:
+        return content.hex()
+
+
+def _diff_index_vs_worktree(git_dir, repo_root):
+    index_entries = read_index(git_dir)
+    working = get_working_tree(repo_root)
+    all_paths = set(index_entries.keys()) | set(working.keys())
+    output_parts = []
+
+    for path in sorted(all_paths):
+        index_info = index_entries.get(path)
+        work_info = working.get(path)
+
+        if index_info is None:
+            output_parts.append(f"diff --git a/{path} b/{path}")
+            output_parts.append("new file mode 100644")
+            output_parts.append("index 0000000..0000000")
+            text = work_info[1].decode("utf-8", errors="replace") if work_info else ""
+            diff = compute_diff("", text, "/dev/null", f"b/{path}")
+            if diff:
+                output_parts.extend(diff)
+            continue
+
+        if work_info is None:
+            output_parts.append(f"diff --git a/{path} b/{path}")
+            output_parts.append(f"deleted file mode {index_info[0]}")
+            output_parts.append("index 0000000..0000000")
+            old_text = _get_blob_text(git_dir, index_info[1])
+            diff = compute_diff(old_text, "", f"a/{path}", "/dev/null")
+            if diff:
+                output_parts.extend(diff)
+            continue
+
+        mode_i, sha_i = index_info
+        mode_w, content_w = work_info
+        try:
+            sha_w = compute_sha1("blob", content_w)
+        except Exception:
+            sha_w = ""
+        if mode_i == mode_w and sha_i == sha_w:
+            continue
+
+        old_text = _get_blob_text(git_dir, sha_i)
+        new_text = content_w.decode("utf-8", errors="replace")
+        if old_text == new_text and mode_i == mode_w:
+            continue
+        output_parts.append(f"diff --git a/{path} b/{path}")
+        output_parts.append(f"index {sha_i[:7]}..{sha_w[:7]}")
+        if mode_i != mode_w:
+            output_parts.append(f"old mode {mode_i}")
+            output_parts.append(f"new mode {mode_w}")
+        diff = compute_diff(old_text, new_text, f"a/{path}", f"b/{path}")
+        if diff:
+            output_parts.extend(diff)
+
+    if output_parts:
+        print("\n".join(output_parts))
+
+
+def _diff_head_vs_index(git_dir):
+    head_sha = get_head_sha(git_dir)
+    index_entries = read_index(git_dir)
+    head_files = {}
+    if head_sha is not None:
+        _, commit_content = read_object(git_dir, head_sha)
+        if commit_content is not None:
+            meta = parse_commit(commit_content)
+            head_files = walk_tree(git_dir, meta["tree"])
+
+    all_paths = set(index_entries.keys()) | set(head_files.keys())
+    output_parts = []
+
+    for path in sorted(all_paths):
+        head_info = head_files.get(path)
+        idx_info = index_entries.get(path)
+
+        if head_info is None:
+            output_parts.append(f"diff --git a/{path} b/{path}")
+            output_parts.append(f"new file mode {idx_info[0]}")
+            output_parts.append(f"index 0000000..{idx_info[1][:7]}")
+            text = _get_blob_text(git_dir, idx_info[1])
+            diff = compute_diff("", text, "/dev/null", f"b/{path}")
+            if diff:
+                output_parts.extend(diff)
+            continue
+
+        if idx_info is None:
+            output_parts.append(f"diff --git a/{path} b/{path}")
+            output_parts.append(f"deleted file mode {head_info[0]}")
+            output_parts.append(f"index {head_info[1][:7]}..0000000")
+            old_text = _get_blob_text(git_dir, head_info[1])
+            diff = compute_diff(old_text, "", f"a/{path}", "/dev/null")
+            if diff:
+                output_parts.extend(diff)
+            continue
+
+        h_mode, h_sha = head_info
+        i_mode, i_sha = idx_info
+        if h_mode == i_mode and h_sha == i_sha:
+            continue
+
+        old_text = _get_blob_text(git_dir, h_sha)
+        new_text = _get_blob_text(git_dir, i_sha)
+        output_parts.append(f"diff --git a/{path} b/{path}")
+        output_parts.append(f"index {h_sha[:7]}..{i_sha[:7]}")
+        if h_mode != i_mode:
+            output_parts.append(f"old mode {h_mode}")
+            output_parts.append(f"new mode {i_mode}")
+        diff = compute_diff(old_text, new_text, f"a/{path}", f"b/{path}")
+        if diff:
+            output_parts.extend(diff)
+
+    if output_parts:
+        print("\n".join(output_parts))
+
+
+def _diff_two_commits(git_dir, a_ref, b_ref):
+    def resolve(ref):
+        if ref is None:
+            return get_head_sha(git_dir)
+        branches = list_branches(git_dir)
+        if ref in branches:
+            from mygitlib.refs import read_ref
+            return read_ref(git_dir, f"refs/heads/{ref}")
+        return ref
+    a_sha = resolve(a_ref)
+    b_sha = resolve(b_ref)
+
+    def get_files(sha):
+        if sha is None:
+            return {}
+        _, cc = read_object(git_dir, sha)
+        if cc is None:
+            return {}
+        meta = parse_commit(cc)
+        return walk_tree(git_dir, meta["tree"])
+
+    a_files = get_files(a_sha)
+    b_files = get_files(b_sha)
+    output_parts = []
+    all_paths = set(a_files.keys()) | set(b_files.keys())
+
+    for path in sorted(all_paths):
+        a_info = a_files.get(path)
+        b_info = b_files.get(path)
+
+        if a_info is None:
+            output_parts.append(f"diff --git a/{path} b/{path}")
+            output_parts.append(f"new file mode {b_info[0]}")
+            output_parts.append(f"index 0000000..{b_info[1][:7]}")
+            text = _get_blob_text(git_dir, b_info[1])
+            diff = compute_diff("", text, "/dev/null", f"b/{path}")
+            if diff:
+                output_parts.extend(diff)
+            continue
+
+        if b_info is None:
+            output_parts.append(f"diff --git a/{path} b/{path}")
+            output_parts.append(f"deleted file mode {a_info[0]}")
+            output_parts.append(f"index {a_info[1][:7]}..0000000")
+            old_text = _get_blob_text(git_dir, a_info[1])
+            diff = compute_diff(old_text, "", f"a/{path}", "/dev/null")
+            if diff:
+                output_parts.extend(diff)
+            continue
+
+        a_mode, a_sha = a_info
+        b_mode, b_sha = b_info
+        if a_mode == b_mode and a_sha == b_sha:
+            continue
+        old_text = _get_blob_text(git_dir, a_sha)
+        new_text = _get_blob_text(git_dir, b_sha)
+        output_parts.append(f"diff --git a/{path} b/{path}")
+        output_parts.append(f"index {a_sha[:7]}..{b_sha[:7]}")
+        if a_mode != b_mode:
+            output_parts.append(f"old mode {a_mode}")
+            output_parts.append(f"new mode {b_mode}")
+        diff = compute_diff(old_text, new_text, f"a/{path}", f"b/{path}")
+        if diff:
+            output_parts.extend(diff)
+
+    if output_parts:
+        print("\n".join(output_parts))
+
+
+def cmd_merge(args):
+    git_dir = find_git_dir(os.getcwd())
+    if git_dir is None:
+        print("fatal: not a mygit repository", file=sys.stderr)
+        return 1
+    repo_root = get_repo_root(os.getcwd())
+
+    if is_dirty(repo_root, git_dir):
+        print("error: Your local changes would be overwritten by merge.", file=sys.stderr)
+        print("Please commit your changes or stash them before you merge.", file=sys.stderr)
+        print("Aborting", file=sys.stderr)
+        return 1
+
+    head_sha = get_head_sha(git_dir)
+    if head_sha is None:
+        print("fatal: refusing to merge unrelated histories", file=sys.stderr)
+        return 1
+
+    branches = list_branches(git_dir)
+    target = args.branch
+    their_sha = None
+    if target in branches:
+        from mygitlib.refs import read_ref
+        their_sha = read_ref(git_dir, f"refs/heads/{target}")
+    else:
+        obj_type, _ = read_object(git_dir, target)
+        if obj_type == "commit":
+            their_sha = target
+    if their_sha is None:
+        print(f"merge: {target} - not something we can merge", file=sys.stderr)
+        return 1
+
+    if head_sha == their_sha:
+        print("Already up to date.")
+        return 0
+
+    if is_ancestor(git_dir, head_sha, their_sha):
+        _, commit_content = read_object(git_dir, their_sha)
+        meta = parse_commit(commit_content)
+        tree_sha = meta["tree"]
+        checkout_tree(git_dir, tree_sha, repo_root)
+        head_files = walk_tree(git_dir, tree_sha)
+        index_entries = {p: info for p, info in head_files.items()}
+        write_index(git_dir, index_entries)
+        set_head_sha(git_dir, their_sha)
+        their_name = target if target in branches else their_sha[:7]
+        print(f"Fast-forward")
+        print(f"Up to fast-forward")
+        print(f"Fast-forward merge, HEAD is now at {their_sha[:7]}")
+        return 0
+
+    if is_ancestor(git_dir, their_sha, head_sha):
+        print("Already up to date.")
+        return 0
+
+    lca_sha = find_lca(git_dir, head_sha, their_sha)
+    if lca_sha is None:
+        print("fatal: refusing to merge unrelated histories", file=sys.stderr)
+        return 1
+
+    def get_commit_files(sha):
+        _, cc = read_object(git_dir, sha)
+        if cc is None:
+            return {}
+        m = parse_commit(cc)
+        return walk_tree(git_dir, m["tree"])
+
+    base_files = get_commit_files(lca_sha)
+    our_files = get_commit_files(head_sha)
+    their_files = get_commit_files(their_sha)
+
+    all_paths = set(base_files.keys()) | set(our_files.keys()) | set(their_files.keys())
+    new_index = {}
+    conflicts = []
+    results = {}
+
+    for path in sorted(all_paths):
+        b_info = base_files.get(path)
+        o_info = our_files.get(path)
+        t_info = their_files.get(path)
+
+        if o_info == t_info:
+            if o_info is not None:
+                new_index[path] = o_info
+                results[path] = _get_blob_text(git_dir, o_info[1])
+            continue
+
+        if b_info == o_info and t_info is not None:
+            new_index[path] = t_info
+            results[path] = _get_blob_text(git_dir, t_info[1])
+            continue
+
+        if b_info == t_info and o_info is not None:
+            new_index[path] = o_info
+            results[path] = _get_blob_text(git_dir, o_info[1])
+            continue
+
+        if o_info is None and t_info is not None and b_info is None:
+            new_index[path] = t_info
+            results[path] = _get_blob_text(git_dir, t_info[1])
+            continue
+
+        if t_info is None and o_info is not None and b_info is None:
+            new_index[path] = o_info
+            results[path] = _get_blob_text(git_dir, o_info[1])
+            continue
+
+        if o_info is None and t_info is not None and b_info is not None:
+            conflicts.append((path, "modify/delete"))
+            base_text = _get_blob_text(git_dir, b_info[1])
+            _, merged_text = three_way_merge(
+                base_text, "", _get_blob_text(git_dir, t_info[1]),
+                "HEAD", target
+            )
+            results[path] = ""
+            continue
+
+        if t_info is None and o_info is not None and b_info is not None:
+            conflicts.append((path, "modify/delete"))
+            base_text = _get_blob_text(git_dir, b_info[1])
+            _, merged_text = three_way_merge(
+                base_text, _get_blob_text(git_dir, o_info[1]), "",
+                "HEAD", target
+            )
+            results[path] = _get_blob_text(git_dir, o_info[1])
+            continue
+
+        base_text = _get_blob_text(git_dir, b_info[1]) if b_info else ""
+        our_text = _get_blob_text(git_dir, o_info[1]) if o_info else ""
+        their_text = _get_blob_text(git_dir, t_info[1]) if t_info else ""
+
+        merged_text, has_conflict = three_way_merge(
+            base_text, our_text, their_text,
+            "HEAD", target
+        )
+        results[path] = merged_text
+        mode = o_info[0] if o_info else (t_info[0] if t_info else "100644")
+        content_bytes = merged_text.encode("utf-8")
+        new_sha = create_blob(git_dir, content_bytes)
+        new_index[path] = (mode, new_sha)
+        if has_conflict:
+            conflicts.append((path, "content"))
+
+    for path, text in results.items():
+        full = os.path.join(repo_root, path)
+        mode, _ = new_index.get(path, ("100644", ""))
+        write_file_bytes(full, text.encode("utf-8"))
+        if mode == "100755":
+            import stat
+            try:
+                os.chmod(full, os.stat(full).st_mode | stat.S_IEXEC)
+            except OSError:
+                pass
+
+    write_index(git_dir, new_index)
+
+    if conflicts:
+        print("Auto-merging files...")
+        for path, kind in conflicts:
+            print(f"CONFLICT ({kind}): Merge conflict in {path}")
+        print("Automatic merge failed; fix conflicts and then commit the result.")
+        merge_msg_path = os.path.join(git_dir, "MERGE_MSG")
+        with open(merge_msg_path, "w") as f:
+            f.write(f"Merge branch '{target}'\n")
+            f.write("\n# Conflicts:\n")
+            for path, _ in conflicts:
+                f.write(f"#\t{path}\n")
+        merge_head_path = os.path.join(git_dir, "MERGE_HEAD")
+        with open(merge_head_path, "w") as f:
+            f.write(their_sha + "\n")
+        return 1
+
+    tree_sha = build_tree_from_index(git_dir, new_index)
+    parents = [head_sha, their_sha]
+    author = os.environ.get("USER", "mygit")
+    message = f"Merge branch '{target}'"
+    merge_commit_sha = create_commit(git_dir, tree_sha, parents, author, message)
+    set_head_sha(git_dir, merge_commit_sha)
+
+    _, our_cc = read_object(git_dir, head_sha)
+    our_meta = parse_commit(our_cc)
+    our_first = our_meta.get("message", "").splitlines()[0]
+    _, their_cc = read_object(git_dir, their_sha)
+    their_meta = parse_commit(their_cc)
+    their_first = their_meta.get("message", "").splitlines()[0]
+
+    print(f"Merge made by the 'three-way' strategy.")
+    for path in sorted(all_paths):
+        if path in base_files and path in our_files and path in their_files:
+            if base_files[path] != our_files[path] and base_files[path] != their_files[path]:
+                print(f" {path} | changes merged")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="mygit", description="Minimal Git implementation")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_init = subparsers.add_parser("init", help="Initialize an empty repository")
+    p_init.set_defaults(func=cmd_init)
+
+    p_add = subparsers.add_parser("add", help="Add file contents to the index")
+    p_add.add_argument("paths", nargs="+")
+    p_add.set_defaults(func=cmd_add)
+
+    p_commit = subparsers.add_parser("commit", help="Record changes to the repository")
+    p_commit.add_argument("-m", dest="m", default=None, help="Commit message")
+    p_commit.add_argument("--message", dest="message", default=None)
+    p_commit.add_argument("--author", dest="author", default=None)
+    p_commit.add_argument("-F", "--file", dest="file", default=None)
+    p_commit.set_defaults(func=cmd_commit)
+
+    p_log = subparsers.add_parser("log", help="Show commit logs")
+    p_log.add_argument("-n", dest="n", type=int, default=None)
+    p_log.set_defaults(func=cmd_log)
+
+    p_branch = subparsers.add_parser("branch", help="List, create, or delete branches")
+    p_branch.add_argument("branch_name", nargs="?", default=None)
+    p_branch.add_argument("-d", "--delete", dest="delete", action="store_true")
+    p_branch.add_argument("-f", "--force", dest="force", action="store_true")
+    p_branch.set_defaults(func=cmd_branch)
+
+    p_checkout = subparsers.add_parser("checkout", help="Switch branches or restore working tree files")
+    p_checkout.add_argument("branch", nargs="?", default=None,
+                            help="Branch name or commit reference")
+    p_checkout.add_argument("-b", dest="b", action="store_true",
+                            help="Create a new branch and switch to it")
+    p_checkout.set_defaults(func=cmd_checkout)
+
+    p_diff = subparsers.add_parser("diff", help="Show changes between commits, commit and working tree, etc")
+    p_diff.add_argument("--cached", dest="cached", action="store_true",
+                        help="Show diff between HEAD and index")
+    p_diff.add_argument("commit", nargs="?", default=None)
+    p_diff.add_argument("commit2", nargs="?", default=None)
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_merge = subparsers.add_parser("merge", help="Join two or more development histories together")
+    p_merge.add_argument("branch")
+    p_merge.set_defaults(func=cmd_merge)
+
+    args = parser.parse_args()
+    if hasattr(args, "func"):
+        sys.exit(args.func(args) or 0)
+    else:
+        parser.print_help()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
