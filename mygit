@@ -602,22 +602,50 @@ def cmd_merge(args):
 
         if o_info is None and t_info is not None and b_info is not None:
             conflicts.append((path, "modify/delete"))
+            their_text = _get_blob_text(git_dir, t_info[1])
             base_text = _get_blob_text(git_dir, b_info[1])
-            _, merged_text = three_way_merge(
-                base_text, "", _get_blob_text(git_dir, t_info[1]),
-                "HEAD", target
+            merged_lines = []
+            merged_lines.append("<<<<<<< HEAD")
+            merged_lines.append("=======")
+            if their_text:
+                their_lines = their_text.splitlines()
+                merged_lines.extend(their_lines)
+            merged_lines.append(">>>>>>> " + target)
+            original_newline = base_text.endswith("\n") if base_text else (
+                their_text.endswith("\n") if their_text else False
             )
-            results[path] = ""
+            merged_text = "\n".join(merged_lines)
+            if original_newline:
+                merged_text += "\n"
+            results[path] = merged_text
+            mode = t_info[0]
+            content_bytes = merged_text.encode("utf-8")
+            new_sha = create_blob(git_dir, content_bytes)
+            new_index[path] = (mode, new_sha)
             continue
 
         if t_info is None and o_info is not None and b_info is not None:
             conflicts.append((path, "modify/delete"))
+            our_text = _get_blob_text(git_dir, o_info[1])
             base_text = _get_blob_text(git_dir, b_info[1])
-            _, merged_text = three_way_merge(
-                base_text, _get_blob_text(git_dir, o_info[1]), "",
-                "HEAD", target
+            merged_lines = []
+            merged_lines.append("<<<<<<< HEAD")
+            if our_text:
+                our_lines = our_text.splitlines()
+                merged_lines.extend(our_lines)
+            merged_lines.append("=======")
+            merged_lines.append(">>>>>>> " + target)
+            original_newline = base_text.endswith("\n") if base_text else (
+                our_text.endswith("\n") if our_text else False
             )
-            results[path] = _get_blob_text(git_dir, o_info[1])
+            merged_text = "\n".join(merged_lines)
+            if original_newline:
+                merged_text += "\n"
+            results[path] = merged_text
+            mode = o_info[0]
+            content_bytes = merged_text.encode("utf-8")
+            new_sha = create_blob(git_dir, content_bytes)
+            new_index[path] = (mode, new_sha)
             continue
 
         base_text = _get_blob_text(git_dir, b_info[1]) if b_info else ""
@@ -850,11 +878,21 @@ def _apply_commit_3way(git_dir, repo_root, base_sha, our_sha, their_sha, commit_
 
         if o_info is None and t_info is not None and b_info is not None:
             conflicts.append((path, "modify/delete"))
+            their_text = _get_blob_text(git_dir, t_info[1])
             base_text = _get_blob_text(git_dir, b_info[1])
-            _, merged_text = three_way_merge(
-                base_text, "", _get_blob_text(git_dir, t_info[1]),
-                "HEAD", commit_msg[:30]
+            merged_lines = []
+            merged_lines.append("<<<<<<< HEAD")
+            merged_lines.append("=======")
+            if their_text:
+                their_lines = their_text.splitlines()
+                merged_lines.extend(their_lines)
+            merged_lines.append(">>>>>>> " + commit_msg[:30])
+            original_newline = base_text.endswith("\n") if base_text else (
+                their_text.endswith("\n") if their_text else False
             )
+            merged_text = "\n".join(merged_lines)
+            if original_newline:
+                merged_text += "\n"
             results[path] = merged_text
             mode = t_info[0]
             content_bytes = merged_text.encode("utf-8")
@@ -864,11 +902,21 @@ def _apply_commit_3way(git_dir, repo_root, base_sha, our_sha, their_sha, commit_
 
         if t_info is None and o_info is not None and b_info is not None:
             conflicts.append((path, "modify/delete"))
+            our_text = _get_blob_text(git_dir, o_info[1])
             base_text = _get_blob_text(git_dir, b_info[1])
-            _, merged_text = three_way_merge(
-                base_text, _get_blob_text(git_dir, o_info[1]), "",
-                "HEAD", commit_msg[:30]
+            merged_lines = []
+            merged_lines.append("<<<<<<< HEAD")
+            if our_text:
+                our_lines = our_text.splitlines()
+                merged_lines.extend(our_lines)
+            merged_lines.append("=======")
+            merged_lines.append(">>>>>>> " + commit_msg[:30])
+            original_newline = base_text.endswith("\n") if base_text else (
+                our_text.endswith("\n") if our_text else False
             )
+            merged_text = "\n".join(merged_lines)
+            if original_newline:
+                merged_text += "\n"
             results[path] = merged_text
             mode = o_info[0]
             content_bytes = merged_text.encode("utf-8")
